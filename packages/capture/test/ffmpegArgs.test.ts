@@ -70,12 +70,28 @@ describe("buildFfmpegArgs", () => {
     expect(after(args, "-vf")).toBe("hwdownload,format=bgra,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p");
     // The dshow device name stays one argv element, spaces and all.
     expect(args).toContain("audio=Microphone (Realtek(R) Audio)");
-    expect(args.join(" ")).toContain("-map 0:v:0 -map 1:a:0");
+    expect(args.indexOf("dshow")).toBeLessThan(args.indexOf("lavfi"));
+    expect(args.join(" ")).toContain("-map 1:v:0 -map 0:a:0");
+  });
+
+  it("opens a Windows dshow microphone before the screen grabber for both ddagrab and gdigrab", () => {
+    const audio = { backend: "dshow" as const, device: "Microphone Array" };
+    for (const video of [{ backend: "ddagrab" as const, outputIndex: 0 }, { backend: "gdigrab" as const }]) {
+      const args = buildFfmpegArgs({ ...base, video, audio });
+      const firstInput = args.indexOf("-i");
+      const secondInput = args.indexOf("-i", firstInput + 1);
+      expect(args[firstInput + 1]).toBe("audio=Microphone Array");
+      expect(secondInput).toBeGreaterThan(firstInput);
+      expect(args.join(" ")).toContain("-map 1:v:0 -map 0:a:0");
+      expect(after(args, "-c:a")).toBe("aac");
+    }
   });
 
   it("falls back to gdigrab, cropped to a display when its bounds are known", () => {
     const whole = buildFfmpegArgs({ ...base, video: { backend: "gdigrab" } });
     expect(whole.join(" ")).toContain("-f gdigrab -draw_mouse 1 -framerate 30 -i desktop");
+    expect(whole.join(" ")).toContain("-map 0:v:0");
+    expect(whole).not.toContain("-c:a");
     const cropped = buildFfmpegArgs({ ...base, video: { backend: "gdigrab", rect: { x: -1920, y: 0, width: 1920, height: 1080 } } });
     expect(after(cropped, "-offset_x")).toBe("-1920");
     expect(after(cropped, "-video_size")).toBe("1920x1080");

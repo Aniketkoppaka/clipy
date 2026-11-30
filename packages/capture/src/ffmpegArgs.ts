@@ -137,18 +137,31 @@ export function videoFilter(backend: Backend): string {
 export function buildFfmpegArgs(plan: CapturePlan): string[] {
   const args = ["-hide_banner", "-loglevel", "info", "-nostats", "-y"];
   const video = videoInputArgs(plan.video, plan.fps);
-  args.push(...video);
+  let videoMap = "0:v:0";
   let audioMap: string | null = null;
   if (plan.video.backend === "avfoundation") {
+    args.push(...video);
     const audio = plan.audio?.backend === "avfoundation" ? plan.audio.device : "none";
     args.push("-i", `${plan.video.device}:${audio}`);
     if (plan.audio?.backend === "avfoundation") audioMap = "0:a:0";
-  } else if (plan.audio) {
-    if (plan.audio.backend === "avfoundation") throw new Error("avfoundation audio needs the avfoundation video backend");
+  } else if (plan.audio?.backend === "dshow") {
+    // DirectShow microphones can take several seconds to open on Windows.
+    // Open the audio device before the screen grabber so video capture starts
+    // just before ffmpeg prints "Press [q] to stop" and frames stay aligned
+    // with the pointer sidecar.
     args.push(...audioInputArgs(plan.audio));
-    audioMap = "1:a:0";
+    args.push(...video);
+    videoMap = "1:v:0";
+    audioMap = "0:a:0";
+  } else {
+    args.push(...video);
+    if (plan.audio) {
+      if (plan.audio.backend === "avfoundation") throw new Error("avfoundation audio needs the avfoundation video backend");
+      args.push(...audioInputArgs(plan.audio));
+      audioMap = "1:a:0";
+    }
   }
-  args.push("-map", "0:v:0");
+  args.push("-map", videoMap);
   if (audioMap) args.push("-map", audioMap);
   args.push("-vf", videoFilter(plan.video.backend));
   args.push(...encoderArgs(plan.encoder, plan.fps));
