@@ -186,6 +186,25 @@ describe.skipIf(!hasFfmpeg)("extractAudio with more than one audio track", () =>
   it("still reports a file with no audio as having no audio track", async () => {
     await expect(extractAudio(silentVideo, join(dir, "track-none.wav"), undefined, "mix")).rejects.toThrow(/no audio track/);
   });
+
+  it("counts and extracts tracks even when a stream carries >150 KiB of metadata", async () => {
+    const lyrics = Array.from({ length: 3000 }, (_, i) => `Transcript line ${i}: listen to this recording.`).join("\\\n");
+    const metaFile = join(dir, "long-lyrics.ffmeta");
+    writeFileSync(metaFile, `;FFMETADATA1\nLYRICS=${lyrics}\n`);
+    const tagged = join(dir, "long-metadata.mka");
+    ff([
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+      "-f", "lavfi", "-i", "sine=frequency=880:duration=1",
+      "-f", "ffmetadata", "-i", metaFile,
+      "-map", "0:a", "-map", "1:a", "-c:a", "pcm_s16le",
+      "-map_metadata:s:a:1", "2:g", tagged,
+    ]);
+    expect(await countAudioTracks(tagged)).toBe(2);
+    expect(await probeMedia(tagged)).toMatchObject({ hasAudio: true });
+    const out = join(dir, "long-metadata-track-1.wav");
+    await extractAudio(tagged, out, undefined, 1);
+    expect((await readWavInfo(out)).durationSec).toBeCloseTo(1, 1);
+  });
 });
 
 describe.skipIf(!hasFfmpeg)("MPEG-TS program audio", () => {

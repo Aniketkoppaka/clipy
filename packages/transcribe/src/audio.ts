@@ -28,13 +28,24 @@ export function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw abortError();
 }
 
+const MAX_STDERR_LINE = 64 * 1024;
+
 /** Run ffmpeg, keeping only the tail of stderr. Rejects clearly when ffmpeg is missing. */
-function runFfmpeg(args: string[], signal?: AbortSignal, keepStderr = 64 * 1024): Promise<RunResult> {
+function runFfmpeg(
+  args: string[],
+  signal?: AbortSignal,
+  keepStderr = 64 * 1024,
+  onStderrLine?: (line: string) => void,
+): Promise<RunResult> {
   throwIfAborted(signal);
   return new Promise((resolve, reject) => {
     const proc = spawn(ffmpegPath(), args, { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
     let stderr = "";
+    let partial = "";
     let processError: NodeJS.ErrnoException | undefined;
+    const emitLine = (line: string) => {
+      onStderrLine!(line.endsWith("\r") ? line.slice(0, -1) : line);
+    };
     const onAbort = () => {
       proc.kill("SIGKILL");
     };
@@ -43,12 +54,33 @@ function runFfmpeg(args: string[], signal?: AbortSignal, keepStderr = 64 * 1024)
     proc.stderr.on("data", (d: string) => {
       stderr += d;
       if (stderr.length > keepStderr * 2) stderr = stderr.slice(-keepStderr);
+      if (onStderrLine) {
+        let start = 0;
+        for (;;) {
+          const nl = d.indexOf("\n", start);
+          if (nl === -1) break;
+          const piece = d.slice(start, nl);
+          if (partial.length < MAX_STDERR_LINE) {
+            partial += piece.slice(0, MAX_STDERR_LINE - partial.length);
+          }
+          emitLine(partial);
+          partial = "";
+          start = nl + 1;
+        }
+        if (start < d.length && partial.length < MAX_STDERR_LINE) {
+          partial += d.slice(start, start + (MAX_STDERR_LINE - partial.length));
+        }
+      }
     });
     proc.on("error", (err: NodeJS.ErrnoException) => {
       processError = err;
     });
     proc.once("close", (code) => {
       signal?.removeEventListener("abort", onAbort);
+      if (onStderrLine && partial.length > 0) {
+        emitLine(partial);
+        partial = "";
+      }
       // The caller can now remove temporary files that FFmpeg had open.
       if (signal?.aborted) {
         reject(abortError());
@@ -112,37 +144,67 @@ const OPEN_FAILED_RE = /No such file|Invalid data found|Permission denied|Is a d
  * The first line of the header dump, `Input #0, <format>, from '<path>':`.
  * ffmpeg prints it only once it has opened the input.
  */
-const INPUT_OPENED_RE = /(?:^|\n)Input #0, /;
-
-/**
- * Whether ffmpeg could not open the input. The header dump of an input it did
- * open quotes the file name and the metadata, so a name or title such as
- * "Permission denied" does not count.
- */
-function openFailed(stderr: string): boolean {
-  return !INPUT_OPENED_RE.test(stderr) && OPEN_FAILED_RE.test(stderr);
-}
+const INPUT_OPENED_LINE_RE = /^Input #0, /;
 
 /**
  * The container's own duration line, indented exactly two spaces. Metadata is
  * printed before it and indented further, even on a value's continuation
- * lines, so a title that mentions a duration cannot match. No `m` flag: its
- * `^` would also match after a U+2028 inside a title.
+ * lines, so a title that mentions a duration cannot match. Lines are split on
+ * `\n` only, so a U+2028 inside a title cannot start a new line.
  */
-const DURATION_RE = /(?:^|\n) {2}Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)/;
+const DURATION_LINE_RE = /^ {2}Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)/;
 
 /**
  * An audio stream line of ffmpeg's header dump, such as
  * `  Stream #0:1(eng): Audio: aac`: indented, and the first thing on its line.
  * Metadata is printed as `key : value`, even on a value's continuation lines,
- * so a title or comment that quotes a stream line cannot match. No `m` flag,
- * for the same reason as DURATION_RE.
+ * so a title or comment that quotes a stream line cannot match.
  */
-const AUDIO_STREAM_RE = /(?:^|\n) +Stream #(\d+:\d+)[^\n]*: Audio:/g;
+const AUDIO_STREAM_LINE_RE = /^ +Stream #(\d+:\d+)[^\n]*: Audio:/;
 
-/** Audio streams in the header dump. MPEG-TS programs can list the same input stream more than once; it counts once. */
-function countAudioStreamLines(header: string): number {
-  return new Set(Array.from(header.matchAll(AUDIO_STREAM_RE), (m) => m[1])).size;
+interface HeaderProbe {
+  openFailed: boolean;
+  durationSec: number | null;
+  audioTracks: number;
+  stderr: string;
+}
+
+/**
+ * Probe the container header by scanning ffmpeg's stderr line by line so long
+ * metadata tags (lyrics, chapters, comments) cannot push `Input #0`,
+ * `Duration:`, or `Stream #...: Audio:` out of the retained stderr tail.
+ * MPEG-TS programs can list the same input stream more than once; it counts once.
+ */
+async function probeHeader(inputPath: string, signal?: AbortSignal): Promise<HeaderProbe> {
+  let inputOpened = false;
+  let sawOpenError = false;
+  let durationSec: number | null = null;
+  const audioStreams = new Set<string>();
+  const { stderr } = await runFfmpeg(
+    ["-hide_banner", "-nostdin", "-i", ffmpegInput(inputPath)],
+    signal,
+    64 * 1024,
+    (line) => {
+      if (!inputOpened && INPUT_OPENED_LINE_RE.test(line)) {
+        inputOpened = true;
+      }
+      if (!inputOpened && OPEN_FAILED_RE.test(line)) {
+        sawOpenError = true;
+      }
+      if (durationSec === null) {
+        const m = DURATION_LINE_RE.exec(line);
+        if (m) durationSec = Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+      }
+      const stream = AUDIO_STREAM_LINE_RE.exec(line);
+      if (stream) audioStreams.add(stream[1]);
+    },
+  );
+  return {
+    openFailed: !inputOpened && sawOpenError,
+    durationSec,
+    audioTracks: audioStreams.size,
+    stderr,
+  };
 }
 
 /**
@@ -152,11 +214,10 @@ function countAudioStreamLines(header: string): number {
  * timestamp. `durationSec` is null when neither works.
  */
 export async function probeMedia(inputPath: string, signal?: AbortSignal): Promise<{ durationSec: number | null; hasAudio: boolean }> {
-  const header = await runFfmpeg(["-hide_banner", "-nostdin", "-i", ffmpegInput(inputPath)], signal, 64 * 1024);
-  const hasAudio = countAudioStreamLines(header.stderr) > 0;
-  const m = DURATION_RE.exec(header.stderr);
-  if (m) return { durationSec: Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]), hasAudio };
-  if (openFailed(header.stderr)) {
+  const header = await probeHeader(inputPath, signal);
+  const hasAudio = header.audioTracks > 0;
+  if (header.durationSec !== null) return { durationSec: header.durationSec, hasAudio };
+  if (header.openFailed) {
     throw new Error((await unreadableInput(inputPath, header.stderr)) ?? `ffmpeg could not read ${inputPath}`);
   }
   const decode = await runFfmpeg(
@@ -173,12 +234,11 @@ export async function probeMedia(inputPath: string, signal?: AbortSignal): Promi
  * ffmpeg cannot open gets the same message as when no track is chosen.
  */
 export async function countAudioTracks(inputPath: string, signal?: AbortSignal): Promise<number> {
-  const header = await runFfmpeg(["-hide_banner", "-nostdin", "-i", ffmpegInput(inputPath)], signal, 64 * 1024);
-  const streams = countAudioStreamLines(header.stderr);
-  if (streams === 0 && openFailed(header.stderr)) {
+  const header = await probeHeader(inputPath, signal);
+  if (header.audioTracks === 0 && header.openFailed) {
     throw new Error((await unreadableInput(inputPath, header.stderr)) ?? `ffmpeg could not read ${inputPath}`);
   }
-  return streams;
+  return header.audioTracks;
 }
 
 /**
