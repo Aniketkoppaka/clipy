@@ -624,10 +624,10 @@ export async function startCapture(options: CaptureOptions, internal: StartOptio
   };
 
   const resumeNow = async (): Promise<void> => {
+    if (!paused) return;
     if (selfEnded) {
       throw new Error("the recording already stopped by itself; call stop() to keep what was recorded");
     }
-    if (!paused) return;
     let maxSeconds = options.maxSeconds;
     if (maxSeconds !== undefined) {
       const recordedSec = segments.reduce((n, s) => n + Math.max(0, s.endedAt - s.startedAt), 0) / 1000;

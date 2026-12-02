@@ -147,6 +147,20 @@ describe("CaptureSession early-stop and pause/resume lifecycle", () => {
     expect(result.warnings.join("\n")).not.toMatch(/stopped early/);
   });
 
+  it("treats resume() as a no-op when not paused, even after ffmpeg exited on its own", async () => {
+    const outPath = join(dir, "unpaused-resume.mp4");
+    const session = await startCapture({ outPath, xDisplay: ":99" });
+
+    spawned[0].finish(1, null, "x11grab: X server connection lost\n");
+    await session.ended;
+
+    await expect(session.resume()).resolves.toBeUndefined();
+    expect(spawned).toHaveLength(1);
+
+    const result = await session.stop();
+    expect(result.warnings.join("\n")).toMatch(/ffmpeg stopped early \(exit 1\)/);
+  });
+
   it("does not emit an early-stop warning for an intentional pause followed by stop", async () => {
     const outPath = join(dir, "normal-pause.mp4");
     const session = await startCapture({ outPath, xDisplay: ":99" });
